@@ -1,4 +1,18 @@
 //! JSON-LD context loaders.
+//!
+//! # Cargo features
+//!
+//! ## `omit-large-contexts`
+//!
+//! Leaves the schema.org and W3C CCG traceability contexts out of the static
+//! loader. Lookups for those IRIs fall through to the caller's context map.
+//!
+//! This is a subtractive feature, and Cargo features are additive: if **any**
+//! crate in the build graph enables `ssi-json-ld/omit-large-contexts`, it is
+//! enabled for **every** consumer of `ssi-json-ld` built in the same cargo
+//! invocation, whether or not they asked for it. Those consumers then lose the
+//! two embedded contexts. Only enable it in a binary that is built on its own
+//! (such as didkit-wasm), not from a library crate.
 
 use std::collections::HashMap;
 use std::sync::Arc;

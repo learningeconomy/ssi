@@ -1,3 +1,37 @@
+//! Verifiable Credentials and Presentations for the Verifiable Credentials Data Model.
+//!
+//! # Cargo features
+//!
+//! ## `omit-json-schema`
+//!
+//! Leaves the JSON Schema validator (and the `boon` and regex dependencies it
+//! needs) out of the build, to cut the size of builds like didkit-wasm.
+//!
+//! When it is enabled, a requested `credentialSchema` check **fails closed**:
+//! [`Credential::check_schema`], [`Credential::verify`] with
+//! [`Check::Schema`], and
+//! [`schema::OneEdTechJsonSchemaValidator2019`] return the error
+//! [`schema::OMITTED_JSON_SCHEMA_ERROR`], and `Check::Schema` is not added to
+//! `checks`. A credential is never reported as schema-valid without being
+//! validated. Credentials without a `credentialSchema` are not affected.
+//!
+//! ### Feature unification
+//!
+//! This is a subtractive feature, and Cargo features are additive: Cargo takes
+//! the union of the features every crate in a build requests for a package. So
+//! if **any** crate in the build graph enables `ssi-vc/omit-json-schema`, it is
+//! enabled for **every** consumer of `ssi-vc` built in the same invocation,
+//! whether or not they asked for it. Those consumers then see schema checks
+//! fail instead of validating. This applies to workspace builds
+//! (`cargo build --workspace`, `--all-features`)
+//! and to a downstream dependency tree where one dependency enables it.
+//!
+//! Only enable it in a binary that is built on its own (such as the
+//! didkit-wasm crate), and don't enable it from a library crate. Build
+//! consumers that need schema validation in a separate cargo invocation.
+//!
+//! The same applies to `ssi-json-ld/omit-large-contexts`.
+
 use std::collections::HashMap as Map;
 use std::convert::{TryFrom, TryInto};
 use std::str::FromStr;
@@ -1595,10 +1629,7 @@ impl Credential {
         #[cfg(feature = "omit-json-schema")]
         {
             let _ = (schema, resolver, context_loader);
-            VerificationResult {
-                warnings: vec![schema::OMITTED_JSON_SCHEMA_WARNING.to_string()],
-                ..VerificationResult::new()
-            }
+            VerificationResult::error(schema::OMITTED_JSON_SCHEMA_ERROR)
         }
 
         #[cfg(not(feature = "omit-json-schema"))]
@@ -3866,24 +3897,62 @@ _:c14n0 <https://w3id.org/security#verificationMethod> <https://example.org/foo/
         assert!(result.checks.contains(&Check::Schema));
     }
 
+    /// With `omit-json-schema`, a requested schema check must fail closed: an
+    /// error callers can't mistake for success, and no `Check::Schema` entry.
     #[cfg(feature = "omit-json-schema")]
     #[async_std::test]
-    async fn credential_schema_is_skipped_with_a_warning() {
+    async fn credential_schema_fails_closed() {
         let mut context_loader = ssi_json_ld::ContextLoader::default();
         let mut options = LinkedDataProofOptions::default();
         options.checks = Some(vec![Check::Schema]);
 
         let vc = Credential::from_json(include_str!("../../examples/vc-clr.jsonld")).unwrap();
+        assert!(vc.credential_schema.is_some());
         let result = vc
             .verify(Some(options), &DIDExample, &mut context_loader)
             .await;
 
-        assert!(result.errors.is_empty());
         assert_eq!(
-            result.warnings,
-            vec![schema::OMITTED_JSON_SCHEMA_WARNING.to_string()]
+            result.errors,
+            vec![schema::OMITTED_JSON_SCHEMA_ERROR.to_string()]
         );
         assert!(!result.checks.contains(&Check::Schema));
+    }
+
+    /// Same contract on the direct `check_schema` path.
+    #[cfg(feature = "omit-json-schema")]
+    #[async_std::test]
+    async fn check_schema_fails_closed() {
+        let mut context_loader = ssi_json_ld::ContextLoader::default();
+        let vc = Credential::from_json(include_str!("../../examples/vc-clr.jsonld")).unwrap();
+        let result = vc.check_schema(&DIDExample, &mut context_loader).await;
+
+        assert_eq!(
+            result.errors,
+            vec![schema::OMITTED_JSON_SCHEMA_ERROR.to_string()]
+        );
+        assert!(result.warnings.is_empty());
+        assert!(!result.checks.contains(&Check::Schema));
+    }
+
+    /// And on the JSON Schema validator itself.
+    #[cfg(feature = "omit-json-schema")]
+    #[async_std::test]
+    async fn schema_validator_fails_closed() {
+        use crate::schema::OneEdTechJsonSchemaValidator2019;
+
+        let mut context_loader = ssi_json_ld::ContextLoader::default();
+        let vc = Credential::from_json(include_str!("../../examples/vc-clr.jsonld")).unwrap();
+        let validator = OneEdTechJsonSchemaValidator2019 {
+            id: URI::String(EXAMPLE_CREDENTIAL_SCHEMA_URL.to_string()),
+        };
+        let result = validator.check(&vc, &DIDExample, &mut context_loader).await;
+
+        assert_eq!(
+            result.errors,
+            vec![schema::OMITTED_JSON_SCHEMA_ERROR.to_string()]
+        );
+        assert!(result.checks.is_empty());
     }
 
     #[async_std::test]

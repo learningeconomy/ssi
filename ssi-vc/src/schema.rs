@@ -13,10 +13,13 @@ use thiserror::Error;
 /// Maximum size of a schema loaded using [`load_schema`].
 pub const MAX_RESPONSE_LENGTH: usize = 2097152; // 2MB
 
-/// Warning returned instead of a schema check when ssi-vc is built with
+/// Error returned instead of a schema check when ssi-vc is built with
 /// `omit-json-schema`.
-pub const OMITTED_JSON_SCHEMA_WARNING: &str =
-    "credentialSchema not checked: this build has no JSON Schema validator (omit-json-schema)";
+///
+/// A requested `credentialSchema` check can't be performed in that build, so it
+/// fails closed rather than reporting a credential as valid without checking it.
+pub const OMITTED_JSON_SCHEMA_ERROR: &str =
+    "credentialSchema cannot be validated: this build has no JSON Schema validator (omit-json-schema)";
 
 pub const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
@@ -44,10 +47,7 @@ impl CredentialSchema for OneEdTechJsonSchemaValidator2019 {
         #[cfg(feature = "omit-json-schema")]
         {
             let _ = credential;
-            VerificationResult {
-                warnings: vec![OMITTED_JSON_SCHEMA_WARNING.to_string()],
-                ..result
-            }
+            result.with_error(OMITTED_JSON_SCHEMA_ERROR.to_string())
         }
 
         #[cfg(not(feature = "omit-json-schema"))]

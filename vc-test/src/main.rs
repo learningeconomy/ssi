@@ -1,4 +1,8 @@
+use std::collections::HashMap;
+
 use ssi::did::example::DIDExample;
+use ssi::did::{Document, VerificationMethod, VerificationMethodMap};
+use ssi::did_resolve::{SeriesResolver, StaticDocumentResolver};
 use ssi::jwk::JWTKeys;
 use ssi::jwk::JWK;
 use ssi::ldp::LinkedDataProofOptions;
@@ -26,7 +30,7 @@ fn take_key(keys: &JWTKeys) -> &JWK {
 }
 
 async fn generate_jwt(data: &str, keys: &JWTKeys, aud: &str, sign: bool) -> String {
-    let resolver = DIDExample;
+    let did_example = DIDExample;
     let vc = Credential::from_json_unsigned(data).unwrap();
     let options = LinkedDataProofOptions {
         domain: Some(aud.to_string()),
@@ -35,6 +39,29 @@ async fn generate_jwt(data: &str, keys: &JWTKeys, aud: &str, sign: bool) -> Stri
         ..Default::default()
     };
     let jwk_opt = if sign { Some(take_key(keys)) } else { None };
+    let mut static_docs = HashMap::new();
+    if let (Some(issuer), Some(jwk)) = (&vc.issuer, jwk_opt) {
+        let issuer_id = issuer.get_id();
+        if !issuer_id.starts_with("did:") {
+            let mut doc = Document::new(&issuer_id);
+            let vm_id = jwk
+                .key_id
+                .clone()
+                .unwrap_or_else(|| format!("{}#key-1", issuer_id));
+            doc.assertion_method = Some(vec![VerificationMethod::Map(VerificationMethodMap {
+                id: vm_id,
+                type_: "JsonWebKey2020".to_string(),
+                controller: issuer_id.clone(),
+                public_key_jwk: Some(jwk.to_public()),
+                ..Default::default()
+            })]);
+            static_docs.insert(issuer_id, doc);
+        }
+    }
+    let static_resolver = StaticDocumentResolver::new(static_docs);
+    let resolver = SeriesResolver {
+        resolvers: vec![&static_resolver, &did_example],
+    };
     vc.generate_jwt(jwk_opt, &options, &resolver).await.unwrap()
 }
 

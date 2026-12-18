@@ -8,6 +8,20 @@ description = "Implementation of Verifiable Credentials and Presentations for th
 repository = "https://github.com/spruceid/ssi/"
 documentation = "https://docs.rs/ssi-vc/"
 
+[features]
+## Skip JSON Schema (credentialSchema) validation, so the boon validator and
+## the regex engine it pulls in (~925 KB in the didkit WASM) aren't linked in.
+## A requested credentialSchema check then fails closed: it returns an error
+## (`schema::OMITTED_JSON_SCHEMA_ERROR`) and doesn't list credentialSchema in
+## `checks`, so a credential is never reported as schema-valid without being
+## validated. Meant for size-bound builds like didkit-wasm.
+##
+## WARNING: Cargo unifies features across the whole build graph. If any crate
+## in a build enables `omit-json-schema`, it is enabled for every consumer of
+## ssi-vc in that same cargo invocation, including ones that never asked for it.
+## See the `ssi-vc` crate docs.
+omit-json-schema = []
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

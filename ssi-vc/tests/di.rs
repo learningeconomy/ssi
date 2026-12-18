@@ -53,6 +53,13 @@ const DI_ISSUER_JSON: &str = r#"{
     },
     {
       "@context": "https://w3id.org/security/multikey/v1",
+      "id": "did:key:zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP#zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP",
+      "controller": "did:key:zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP",
+      "type": "Multikey",
+      "publicKeyMultibase": "zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP"
+    },
+    {
+      "@context": "https://w3id.org/security/multikey/v1",
       "id": "https://vc.example/issuers/5678#z82LkuBieyGShVBhvtE2zoiD6Kma4tJGFtkAhxR5pfkp5QPw4LutoYWhvQCnGjdVn14kujQ",
       "controller": "https://vc.example/issuers/5678",
       "type": "Multikey",

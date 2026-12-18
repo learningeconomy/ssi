@@ -1262,7 +1262,7 @@ impl StaticDocumentResolver {
             .filter_map(|(identifier, json)| {
                 let document = Document::from_json(json).ok()?;
 
-                (document.id.to_string() == *identifier).then(|| (identifier.clone(), document))
+                (document.id == *identifier).then(|| (identifier.clone(), document))
             })
             .collect();
 

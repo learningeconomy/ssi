@@ -1239,6 +1239,13 @@ impl DIDResolver for HTTPDIDResolver {
 /// This is useful when the identifier is not a DID, so a DID method cannot
 /// resolve it, but the caller has already dereferenced the identifier's
 /// document.
+///
+/// A supplied issuer document must come from the verifier's trusted resolution
+/// path. This resolver returns whatever document the caller supplies, and
+/// matching the document id to the identifier alone does not establish the
+/// document's provenance. If an untrusted party can supply the document, it can
+/// list its own key as an authorized verification method and pass the
+/// issuerAuthorization check.
 #[derive(Clone, Default)]
 pub struct StaticDocumentResolver {
     pub documents: HashMap<String, Document>,

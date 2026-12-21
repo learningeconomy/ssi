@@ -1214,7 +1214,8 @@ impl Credential {
         }
         // TODO: error if any unconvertable claims
         // TODO: unify with verify function?
-        let warn_unchecked_issuer = vc.has_non_did_issuer();
+        let check_issuer_authorization = checks.contains(&Check::IssuerAuthorization);
+        let warn_unchecked_issuer = vc.has_non_did_issuer() && !check_issuer_authorization;
 
         let (proofs, matched_jwt) = match vc
             .filter_proofs(options_opt, Some((&header, &claims)), resolver)
@@ -1255,26 +1256,37 @@ impl Credential {
                     .errors
                     .push(format!("Unable to verify signature: {}", err)),
             }
-            if results.checks.contains(&Check::JWS) && warn_unchecked_issuer {
-                results.warnings.push(NON_DID_ISSUER_WARNING.to_string());
+            if results.checks.contains(&Check::JWS) {
+                if check_issuer_authorization {
+                    results.checks.push(Check::IssuerAuthorization);
+                } else if warn_unchecked_issuer {
+                    results.warnings.push(NON_DID_ISSUER_WARNING.to_string());
+                }
             }
 
             return (Some(vc), results);
         }
         // No JWS verified: try to verify a proof.
         if proofs.is_empty() {
-            return (
-                None,
-                VerificationResult::error("No applicable JWS or proof"),
-            );
+            let error = if check_issuer_authorization {
+                "No JWS or proof authorized by credential issuer"
+            } else {
+                "No applicable JWS or proof"
+            };
+
+            return (None, VerificationResult::error(error));
         }
         results =
             verify_proof_candidates(&vc, vc.proof.as_ref(), proofs, resolver, context_loader).await;
         if checks.contains(&Check::Status) {
             results.append(&mut vc.check_status(resolver, context_loader).await);
         }
-        if results.checks.contains(&Check::Proof) && warn_unchecked_issuer {
-            results.warnings.push(NON_DID_ISSUER_WARNING.to_string());
+        if results.checks.contains(&Check::Proof) {
+            if check_issuer_authorization {
+                results.checks.push(Check::IssuerAuthorization);
+            } else if warn_unchecked_issuer {
+                results.warnings.push(NON_DID_ISSUER_WARNING.to_string());
+            }
         }
 
         (Some(vc), results)
@@ -1363,37 +1375,48 @@ impl Credential {
         jwt_params: Option<(&Header, &JWTClaims)>,
         resolver: &'a dyn DIDResolver,
     ) -> Result<(Vec<&'a Proof>, bool), String> {
-        // Restrict proofs to the issuer's verification methods only when the
-        // issuer is a DID. URL issuers are valid in the VC data model, but do
-        // not have a DID document from which to derive an allowed VM set.
         let mut options = options.unwrap_or_default();
-        let restrict_allowed_vms = match options.verification_method.take() {
-            Some(vm) => Some(vec![vm.to_string()]),
-            None => {
-                if let Some(issuer) = &self.issuer {
-                    let issuer_id = issuer.get_id();
+        let check_issuer_authorization = options
+            .checks
+            .as_ref()
+            .map(|checks| checks.contains(&Check::IssuerAuthorization))
+            .unwrap_or(false);
+        let requested_vm = options
+            .verification_method
+            .take()
+            .map(|verification_method| verification_method.to_string());
+        if check_issuer_authorization && options.proof_purpose.is_none() {
+            // Strict mode: proof matching and the issuer relationship lookup must use the
+            // same effective purpose. Options deserialized from JSON leave an omitted
+            // proofPurpose unset, which would otherwise match proofs of any purpose.
+            options.proof_purpose = self.get_default_proof_purpose();
+        }
+        let restrict_allowed_vms = if let Some(issuer) = &self.issuer {
+            let issuer_id = issuer.get_id();
+            let resolve_issuer = check_issuer_authorization
+                || (issuer_id.starts_with("did:") && requested_vm.is_none());
 
-                    if issuer_id.starts_with("did:") {
-                        let proof_purpose = options
-                            .proof_purpose
-                            .clone()
-                            .unwrap_or(ProofPurpose::AssertionMethod);
+            if resolve_issuer {
+                let proof_purpose = options
+                    .proof_purpose
+                    .clone()
+                    .unwrap_or(ProofPurpose::AssertionMethod);
+                let mut authorized_vms =
+                    get_verification_methods_for_purpose(&issuer_id, resolver, proof_purpose)
+                        .await?;
 
-                        Some(
-                            get_verification_methods_for_purpose(
-                                &issuer_id,
-                                resolver,
-                                proof_purpose,
-                            )
-                            .await?,
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
+                if let Some(requested_vm) = requested_vm {
+                    authorized_vms.retain(|authorized_vm| authorized_vm == &requested_vm);
                 }
+
+                Some(authorized_vms)
+            } else {
+                requested_vm.map(|verification_method| vec![verification_method])
             }
+        } else if check_issuer_authorization {
+            return Err("Credential is missing an issuer".to_string());
+        } else {
+            requested_vm.map(|verification_method| vec![verification_method])
         };
         let matched_proofs = self
             .proof
@@ -1428,12 +1451,12 @@ impl Credential {
         resolver: &dyn DIDResolver,
         context_loader: &mut ContextLoader,
     ) -> VerificationResult {
-        let warn_unchecked_issuer = self.has_non_did_issuer();
-
         let checks = options
             .as_ref()
             .and_then(|opts| opts.checks.clone())
             .unwrap_or_default();
+        let check_issuer_authorization = checks.contains(&Check::IssuerAuthorization);
+        let warn_unchecked_issuer = self.has_non_did_issuer() && !check_issuer_authorization;
         let (proofs, _) = match self.filter_proofs(options, None, resolver).await {
             Ok(proofs) => proofs,
             Err(err) => {
@@ -1441,8 +1464,13 @@ impl Credential {
             }
         };
         if proofs.is_empty() {
-            return VerificationResult::error("No applicable proof");
-            // TODO: say why, e.g. expired
+            let error = if check_issuer_authorization {
+                "No proof authorized by credential issuer"
+            } else {
+                "No applicable proof"
+            };
+
+            return VerificationResult::error(error);
         }
         let mut results =
             verify_proof_candidates(self, self.proof.as_ref(), proofs, resolver, context_loader)
@@ -1454,8 +1482,12 @@ impl Credential {
         if checks.contains(&Check::Schema) {
             results.append(&mut self.check_schema(resolver, context_loader).await);
         }
-        if results.checks.contains(&Check::Proof) && warn_unchecked_issuer {
-            results.warnings.push(NON_DID_ISSUER_WARNING.to_string());
+        if results.checks.contains(&Check::Proof) {
+            if check_issuer_authorization {
+                results.checks.push(Check::IssuerAuthorization);
+            } else if warn_unchecked_issuer {
+                results.warnings.push(NON_DID_ISSUER_WARNING.to_string());
+            }
         }
 
         results
@@ -1914,6 +1946,15 @@ impl Presentation {
                 ),
             );
         }
+        if checks.contains(&Check::IssuerAuthorization) {
+            // TODO: apply check to embedded VCs
+            return (
+                None,
+                VerificationResult::error(
+                    "issuerAuthorization check not valid for VerifiablePresentation",
+                ),
+            );
+        }
         // let mut options = options_opt.unwrap_or_default();
         let (header_b64, payload_enc, signature_b64) = match ssi_jws::split_jws(jwt) {
             Ok(parts) => parts,
@@ -2220,6 +2261,12 @@ impl Presentation {
             // TODO: apply check to embedded VCs
             return VerificationResult::error(
                 "credentialStatus check not valid for VerifiablePresentation",
+            );
+        }
+        if checks.contains(&Check::IssuerAuthorization) {
+            // TODO: apply check to embedded VCs
+            return VerificationResult::error(
+                "issuerAuthorization check not valid for VerifiablePresentation",
             );
         }
         let (proofs, _) = match self.filter_proofs(options, None, resolver).await {
@@ -4902,5 +4949,221 @@ _:c14n0 <https://w3id.org/security#verificationMethod> <https://example.org/foo/
         assert!(verification_result.errors.is_empty());
 
         assert_eq!(sig_hex, "0xd9a03af99298b50303343ae7b89e14eb7622d64023ddb2df6c220bd5b017fa2b48ab09a6754042eeeb3785ab64f3eab1dd4fd89dbbbbd0181f135b1b938b99841c");
+    }
+
+    // Review regressions for the issuerAuthorization check (ssi#6 review 6420904178).
+    async fn signed_bar_credential(proof_purpose: ProofPurpose) -> (Credential, JWK) {
+        let mut credential = Credential::from_json_unsigned(
+            r#"{
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential"],
+                "issuer": "did:example:bar",
+                "validFrom": "2026-01-01T00:00:00Z",
+                "credentialSubject": { "id": "did:example:subject" }
+            }"#,
+        )
+        .unwrap();
+        let key: JWK = serde_json::from_str(JWK_JSON_BAR).unwrap();
+        let options = LinkedDataProofOptions {
+            type_: Some(ProofSuiteType::DataIntegrityProof),
+            verification_method: Some(URI::String("did:example:bar#key1".to_string())),
+            proof_purpose: Some(proof_purpose),
+            cryptosuite: Some(
+                ssi_ldp::suites::dataintegrity::DataIntegrityCryptoSuite::EddsaRdfc2022,
+            ),
+            ..Default::default()
+        };
+        let proof = credential
+            .generate_proof(&key, &options, &DIDExample, &mut ContextLoader::default())
+            .await
+            .unwrap();
+        credential.add_proof(proof);
+        (credential, key)
+    }
+
+    fn strict_options_from_json(json: &str) -> LinkedDataProofOptions {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[async_std::test]
+    async fn issuer_authorization_omitted_json_proof_purpose_defaults_to_assertion_method() {
+        // did:example:bar#key1 is authorized for both assertionMethod and authentication,
+        // so only proof matching on the effective purpose can reject this proof.
+        let (credential, _) = signed_bar_credential(ProofPurpose::Authentication).await;
+        let options = strict_options_from_json(r#"{"checks": ["proof", "issuerAuthorization"]}"#);
+        assert!(options.proof_purpose.is_none());
+
+        let result = credential
+            .verify(Some(options), &DIDExample, &mut ContextLoader::default())
+            .await;
+
+        assert!(
+            !result.errors.is_empty(),
+            "authentication proof must not satisfy strict verification with omitted proofPurpose: {:?}",
+            result
+        );
+        assert!(!result.checks.contains(&Check::IssuerAuthorization));
+    }
+
+    #[async_std::test]
+    async fn issuer_authorization_omitted_json_proof_purpose_accepts_assertion_method_proof() {
+        let (credential, _) = signed_bar_credential(ProofPurpose::AssertionMethod).await;
+        let options = strict_options_from_json(r#"{"checks": ["proof", "issuerAuthorization"]}"#);
+        assert!(options.proof_purpose.is_none());
+
+        let result = credential
+            .verify(Some(options), &DIDExample, &mut ContextLoader::default())
+            .await;
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.checks.contains(&Check::IssuerAuthorization));
+    }
+
+    #[async_std::test]
+    async fn issuer_authorization_explicit_proof_purpose_matches_proof_and_relationship() {
+        let (authentication_credential, _) =
+            signed_bar_credential(ProofPurpose::Authentication).await;
+
+        let options = strict_options_from_json(
+            r#"{"checks": ["proof", "issuerAuthorization"], "proofPurpose": "authentication"}"#,
+        );
+        assert_eq!(options.proof_purpose, Some(ProofPurpose::Authentication));
+        let result = authentication_credential
+            .verify(Some(options), &DIDExample, &mut ContextLoader::default())
+            .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.checks.contains(&Check::IssuerAuthorization));
+
+        let options = strict_options_from_json(
+            r#"{"checks": ["proof", "issuerAuthorization"], "proofPurpose": "assertionMethod"}"#,
+        );
+        let result = authentication_credential
+            .verify(Some(options), &DIDExample, &mut ContextLoader::default())
+            .await;
+        assert!(!result.errors.is_empty(), "{:?}", result);
+    }
+
+    #[async_std::test]
+    async fn non_strict_omitted_proof_purpose_still_matches_any_purpose() {
+        let (credential, _) = signed_bar_credential(ProofPurpose::Authentication).await;
+        let options = strict_options_from_json(r#"{"checks": ["proof"]}"#);
+
+        let result = credential
+            .verify(Some(options), &DIDExample, &mut ContextLoader::default())
+            .await;
+
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    async fn signed_bar_presentation() -> (Presentation, String) {
+        let mut credential: Credential = serde_json::from_str(
+            r#"{
+                "@context": "https://www.w3.org/2018/credentials/v1",
+                "type": ["VerifiableCredential"],
+                "issuer": "did:example:bar",
+                "issuanceDate": "2026-01-01T00:00:00Z",
+                "credentialSubject": { "id": "did:example:subject" }
+            }"#,
+        )
+        .unwrap();
+        let key: JWK = serde_json::from_str(JWK_JSON_BAR).unwrap();
+        let vc_options = LinkedDataProofOptions {
+            verification_method: Some(URI::String("did:example:bar#key1".to_string())),
+            proof_purpose: Some(ProofPurpose::AssertionMethod),
+            ..Default::default()
+        };
+        let vc_proof = credential
+            .generate_proof(
+                &key,
+                &vc_options,
+                &DIDExample,
+                &mut ContextLoader::default(),
+            )
+            .await
+            .unwrap();
+        credential.add_proof(vc_proof);
+        let mut presentation = Presentation {
+            context: Contexts::Many(vec![Context::URI(URI::String(DEFAULT_CONTEXT.to_string()))]),
+            id: None,
+            type_: OneOrMany::One("VerifiablePresentation".to_string()),
+            verifiable_credential: Some(OneOrMany::One(CredentialOrJWT::Credential(credential))),
+            proof: None,
+            holder: Some(URI::String("did:example:bar".to_string())),
+            holder_binding: None,
+            property_set: None,
+        };
+        let options = LinkedDataProofOptions {
+            verification_method: Some(URI::String("did:example:bar#key1".to_string())),
+            proof_purpose: Some(ProofPurpose::Authentication),
+            created: None,
+            checks: None,
+            ..Default::default()
+        };
+        let unsigned = presentation.clone();
+        let proof = presentation
+            .generate_proof(&key, &options, &DIDExample, &mut ContextLoader::default())
+            .await
+            .unwrap();
+        presentation.add_proof(proof);
+        let jwt = unsigned
+            .generate_jwt(Some(&key), &options, &DIDExample)
+            .await
+            .unwrap();
+        (presentation, jwt)
+    }
+
+    #[async_std::test]
+    async fn presentation_verify_rejects_issuer_authorization_check() {
+        let (presentation, _) = signed_bar_presentation().await;
+
+        let baseline = presentation
+            .verify(None, &DIDExample, &mut ContextLoader::default())
+            .await;
+        assert!(baseline.errors.is_empty(), "{:?}", baseline.errors);
+
+        let options = strict_options_from_json(r#"{"checks": ["proof", "issuerAuthorization"]}"#);
+        let result = presentation
+            .verify(Some(options), &DIDExample, &mut ContextLoader::default())
+            .await;
+
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.contains("issuerAuthorization")),
+            "Presentation::verify must reject issuerAuthorization: {:?}",
+            result
+        );
+        assert!(!result.checks.contains(&Check::IssuerAuthorization));
+    }
+
+    #[async_std::test]
+    async fn presentation_decode_verify_jwt_rejects_issuer_authorization_check() {
+        let (_, jwt) = signed_bar_presentation().await;
+
+        let (presentation, baseline) =
+            Presentation::decode_verify_jwt(&jwt, None, &DIDExample, &mut ContextLoader::default())
+                .await;
+        assert!(presentation.is_some());
+        assert!(baseline.errors.is_empty(), "{:?}", baseline.errors);
+
+        let options = strict_options_from_json(r#"{"checks": ["proof", "issuerAuthorization"]}"#);
+        let (presentation, result) = Presentation::decode_verify_jwt(
+            &jwt,
+            Some(options),
+            &DIDExample,
+            &mut ContextLoader::default(),
+        )
+        .await;
+
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|error| error.contains("issuerAuthorization")),
+            "Presentation::decode_verify_jwt must reject issuerAuthorization: {:?}",
+            result
+        );
+        assert!(presentation.is_none());
     }
 }
